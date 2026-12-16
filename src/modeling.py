@@ -23,6 +23,7 @@ class ModelPipeline:
     def __init__(self, df: pd.DataFrame, target: str, day_col: str = "day",
                  test_start: str | None = None, test_fraction: float = 0.2,
                  drop_cols=(), random_state: int = 42) -> None:
+        """Validate the columns and split the data by date into train and test sets."""
         for col in (target, day_col):
             if col not in df.columns:
                 raise KeyError(f"Column '{col}' not found")
@@ -72,7 +73,7 @@ class ModelPipeline:
 
     @staticmethod
     def _scores(y_true, y_pred) -> dict:
-        """MAE, RMSE and R2 of one forecast."""
+        """Return MAE, RMSE and R2 for one set of predictions."""
         return {"MAE": mean_absolute_error(y_true, y_pred),
                 "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
                 "R2": r2_score(y_true, y_pred)}

@@ -140,7 +140,7 @@ def download_pm(sensor: pd.Series, days: list[date], raw_dir: Path, workers: int
     gap, which Stage 2 imputes, instead of stopping the whole download.
     """
     def one(d: date) -> pd.DataFrame | None:
-        """Download one day's archive file; return None if it is missing or keeps failing."""
+        """Download and parse one day of the archive; return None if the day fails."""
         url = ARCHIVE.format(d=d.isoformat(), type=sensor.sensor_type, id=sensor.sensor_id)
         try:
             body = _get(url, retries=4)
@@ -178,7 +178,7 @@ def download_weather(sensor: pd.Series, start: date, end: date, raw_dir: Path) -
 
 
 def main(argv=None) -> None:
-    """Command-line entry point: find sensors, then download PM and weather files."""
+    """Command-line entry point: download PM and weather data and save raw CSV files."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--days", type=int, default=365, help="how many past days to fetch")
     ap.add_argument("--sensors", type=int, default=10, help="how many PM sensors to use")

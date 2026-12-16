@@ -18,6 +18,7 @@ class DatabaseManager:
     """
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
+        """Open a connection to ``db_path`` (an in-memory database by default)."""
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path)
 
@@ -123,7 +124,9 @@ class DatabaseManager:
         self.conn.close()
 
     def __enter__(self) -> "DatabaseManager":
+        """Return the manager itself so it can be used in a ``with`` block."""
         return self
 
     def __exit__(self, *exc) -> None:
+        """Close the connection when the ``with`` block ends, even after an error."""
         self.close()

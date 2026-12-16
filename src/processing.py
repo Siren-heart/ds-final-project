@@ -76,6 +76,7 @@ class DataProcessor:
     """
 
     def __init__(self, df: pd.DataFrame, time_col: str = "ts", group_col: str = "station") -> None:
+        """Check the input and keep a copy of it with a datetime time column."""
         if not isinstance(df, pd.DataFrame):
             raise TypeError("DataProcessor expects a pandas DataFrame")
         if df.empty:
@@ -89,7 +90,7 @@ class DataProcessor:
         self.log: list[str] = []
 
     def _check(self, columns) -> None:
-        """Raise KeyError if any of ``columns`` is not in the table."""
+        """Raise KeyError if any of ``columns`` is missing from the data."""
         missing = [c for c in columns if c not in self.df.columns]
         if missing:
             raise KeyError(f"Unknown columns: {missing}")
