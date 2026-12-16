@@ -1,0 +1,588 @@
+---
+title: "Air Quality & Weather Anomaly Monitor"
+subtitle: "Programming for Data Science, final project, Group 3"
+author: "Қанат Мұхаммедканафия Бекзатұлы, Жалғас Жанат Қайратұлы"
+format:
+  html:
+    code-fold: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    df-print: kable
+jupyter: python3
+execute:
+  warning: false
+---
+
+```{python}
+#| label: setup
+#| include: false
+import subprocess
+import sys
+
+import numpy as np
+import pandas as pd
+
+from src import config, viz
+from src.database import DatabaseManager
+from src.modeling import ModelPipeline
+from src.processing import (DataProcessor, add_forecast_features, read_station_files,
+                            seasonal_table, to_daily)
+
+MIN_REAL_SHARE = 0.75          # a day counts as measured if >= 18 of 24 hours have a reading
+LABEL = viz.STATION_LABELS
+```
+
+# Introduction
+
+Almaty sits in a basin at the foot of the Zailiysky Alatau. In winter, cold air settles
+in the basin, coal and gas heating add smoke, and the city is known for its winter smog. This project builds a small, reproducible pipeline that
+downloads open sensor data for Almaty, stores it in SQLite, cleans it, looks at how
+fine particulate matter (PM2.5) depends on season and weather, and tests whether
+tomorrow's PM2.5 can be forecast better than by a naive guess.
+
+**Data.**
+
+* **Air quality**: hourly mean PM2.5 and PM10 from the low-cost sensors of the
+  [Sensor.Community](https://sensor.community/) network, from its open archive.
+* **Weather**: hourly temperature, humidity, dew point, pressure, precipitation and wind
+  at each sensor's coordinates from the [Open-Meteo](https://open-meteo.com/) historical
+  API (CC BY 4.0).
+* **Period**: 15 December 2025 – 14 December 2026, one year.
+
+**Research questions.**
+
+1. In which parts of Almaty and in which months is PM2.5 highest, and how large is the
+   winter peak?
+2. How are wind, temperature and humidity related to pollution on the same day?
+3. How accurately can tomorrow's PM2.5 be forecast, compared with the naive forecast
+   "tomorrow = today"?
+
+```{python}
+#| label: load
+hourly = read_station_files()
+hourly["real_share"] = hourly["pm25"].notna().astype(float)   # 1 = a real reading this hour
+sensors = pd.read_csv(config.RAW_DIR / "sensors.csv")
+sensors.assign(label=("sensor_" + sensors["sensor_id"].astype(str)).map(LABEL),
+               lat=sensors["lat"].round(4), lon=sensors["lon"].round(4))
+```
+
+We asked the download script for 10 sensors, but only **4 outdoor PM sensors** in Almaty
+published data in this period. Two of them (78340 and 90941) cover almost the whole
+year; 101172 only came online in October, and 84862 has data mostly for January and
+early February. Every conclusion below keeps this in mind.
+
+# Stage 1. Database and SQL
+
+The hourly table is split into three related tables (`sql/schema.sql`):
+
+| table | key | columns |
+|---|---|---|
+| `stations` | `station_id` | sensor name |
+| `air_readings` | `station_id`, `ts` | PM2.5, PM10, number of raw readings in the hour |
+| `weather` | `station_id`, `ts` | temperature, humidity, dew point, pressure, rain, wind |
+
+`air_readings` and `weather` have the same primary key `(station_id, ts)`, so one hour of
+air quality joins to exactly one hour of weather, and both refer to `stations` by a
+foreign key. `DatabaseManager.build_air_quality_db()` creates the schema, fills the three
+tables and checks with an `assert` that the two hourly tables have the same number of rows.
+
+```{python}
+#| label: build-db
+config.DB_PATH.unlink(missing_ok=True)          # rebuild from scratch on every render
+db = DatabaseManager(config.DB_PATH)
+counts = db.build_air_quality_db(hourly.drop(columns="real_share"))
+pd.Series(counts, name="rows").to_frame()
+```
+
+The queries live in `sql/queries.sql` and are loaded by name with
+`DatabaseManager.named_query()`.
+
+**Which sensors are the most polluted?** `JOIN` of readings with station names, `WHERE`
+to skip hours without a reading, `GROUP BY` sensor. `hours_over_limit` counts hours
+above 75 µg/m³ (passed as the `:limit` parameter).
+
+```{python}
+#| label: sql-worst
+print(db.named_query("worst_stations"))
+db.query(db.named_query("worst_stations"), params={"limit": 75}).round(1)
+```
+
+The ranking has to be read with care: each sensor's average covers different months.
+101172 only has October to December, the polluted part of the year, so its average is
+high almost by construction. Section 3.4 compares the sensors on the same days.
+
+**Seasonal pattern.** `GROUP BY` month over all hourly readings.
+
+```{python}
+#| label: sql-month
+db.query(db.named_query("pm25_by_month")).round(1)
+```
+
+**Does wind clear the air?** `JOIN` of each air reading with the weather in the same
+hour, then a `CASE` puts each hour into a wind band.
+
+```{python}
+#| label: sql-wind
+db.query(db.named_query("pm25_by_wind")).round(1)
+```
+
+Already in raw SQL the two main patterns are visible: December and January are about
+six times dirtier than June, and calm hours have twice the PM2.5 of windy ones.
+
+**Own query: how complete is each sensor?** `LEFT JOIN` from the weather grid (which has
+every hour) to the readings, `GROUP BY` sensor and `HAVING` to keep sensors with at
+least one reading.
+
+```{python}
+#| label: sql-coverage
+coverage_sql = """
+SELECT s.name AS station,
+       COUNT(*)                              AS hours_in_period,
+       COUNT(a.pm25)                         AS hours_with_pm25,
+       ROUND(100.0 * COUNT(a.pm25) / COUNT(*), 1) AS pct_complete,
+       MIN(CASE WHEN a.pm25 IS NOT NULL THEN w.ts END) AS first_reading,
+       MAX(CASE WHEN a.pm25 IS NOT NULL THEN w.ts END) AS last_reading
+FROM weather AS w
+JOIN stations AS s ON s.station_id = w.station_id
+LEFT JOIN air_readings AS a ON a.station_id = w.station_id AND a.ts = w.ts
+GROUP BY s.name
+HAVING COUNT(a.pm25) > 0
+ORDER BY pct_complete DESC
+"""
+db.query(coverage_sql)
+```
+
+The fourth query, `daily_station_panel`, aggregates the join to one row per sensor and
+day. The same daily table is built in pandas in Stage 2, where the cleaning happens first.
+
+```{python}
+#| label: sql-panel
+db.query(db.named_query("daily_station_panel")).dropna().head().round(1)
+```
+
+```{python}
+#| label: close-db
+#| include: false
+db.close()
+```
+
+# Stage 2. Cleaning and exploratory analysis
+
+## Missing values before cleaning
+
+```{python}
+#| label: missing
+proc = DataProcessor(hourly)
+proc.report().round(3)
+```
+
+Weather comes from a model grid and is complete. PM2.5 and PM10 are missing for about
+half of all sensor-hours: these are the hours the sensors were offline. The map below
+shows when that happened.
+
+```{python}
+#| label: fig-coverage
+#| fig-cap: "Share of hours with a real PM2.5 reading, per sensor and month (before cleaning)."
+viz.plot_coverage(hourly);
+```
+
+## What the cleaning does
+
+```{python}
+#| label: clean
+clean = (proc.drop_duplicates()
+             .flag_anomalies(["pm25", "pm10"])
+             .impute_time(["pm25", "pm10"] + config.WEATHER)
+             .result())
+pd.Series(proc.log, name="cleaning log").to_frame()
+```
+
+1. **Duplicates.** One row per sensor and hour is kept; there were none in this download.
+2. **Anomalies.** Negative values are impossible; extreme values are those with a robust
+   z-score (median and MAD) above 4. The median and MAD are computed **per sensor and
+   per calendar month**. Over the whole year the "normal" level would be set by the
+   long clean summer, and real winter smog would be flagged and deleted. Per month,
+   only spikes that are extreme for that sensor in that month are removed (about 2% of
+   readings).
+3. **Gaps.** Gaps of up to 6 hours are interpolated in time within each sensor. Longer
+   gaps get the sensor's median for that month, so a week-long outage is not drawn as
+   a straight line between its ends.
+
+## Filled days are not measurements
+
+After step 3, a sensor that was offline for most of a month still has a value for every
+hour of it: the monthly median from the few hours it did report. For example, 84862 sent
+a handful of readings in June, and that was enough to fill all of June. A month with
+no data at all stays empty, so the whole of December 2025 is missing for every sensor.
+
+So, before cleaning, we record which hours were real (`real_share`) and, after
+aggregating to days, keep only **measured days**: at least 18 of 24 hours (75%) with a
+real reading. The 75% rule is the usual completeness rule for a daily mean in air-quality
+monitoring. The figures and the model use measured days only.
+
+```{python}
+#| label: daily
+daily = to_daily(clean)                                  # sensor x day, means (rain summed)
+daily["measured"] = daily["real_share"] >= MIN_REAL_SHARE
+obs = daily[daily["measured"]].copy()                    # measured days only
+pd.DataFrame({
+    "days in table": daily.groupby("station").size(),
+    "measured days": daily.groupby("station")["measured"].sum(),
+}).rename(index=LABEL)
+```
+
+## Seasonal summary
+
+Mean PM2.5 per sensor and month on measured days (`seasonal_table()`), and per season
+for all sensors pooled:
+
+```{python}
+#| label: seasonal
+seasonal_table(obs).rename(index=LABEL).round(0)
+```
+
+```{python}
+#| label: by-season
+season_of = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
+             6: "summer", 7: "summer", 8: "summer", 9: "autumn", 10: "autumn", 11: "autumn"}
+obs["season"] = obs["day"].dt.month.map(season_of)
+by_season = (obs.groupby("season")["pm25"]
+                .agg(days="size", mean="mean", median="median",
+                     share_over_WHO=lambda s: (s > viz.WHO_DAILY_PM25).mean() * 100)
+                .reindex(viz.SEASON_ORDER))
+by_season.round(1)
+```
+
+The table uses the WHO 2021 guideline for the 24-hour mean, 15 µg/m³.
+
+```{python}
+#| label: peak
+winter_mean = by_season.loc["winter", "mean"]
+summer_mean = by_season.loc["summer", "mean"]
+peak_ratio = winter_mean / summer_mean
+```
+
+The pooled winter mean is `{python} f"{winter_mean:.0f}"` µg/m³ against
+`{python} f"{summer_mean:.0f}"` in summer, a factor of about
+`{python} f"{peak_ratio:.1f}"`. In summer no measured day exceeded the WHO daily
+guideline; in winter `{python} f"{by_season.loc['winter', 'share_over_WHO']:.0f}"`% did.
+
+## Comparing sensors on the same days
+
+The sensors were online in different months, so their plain averages compare one
+sensor's winter with another's summer. A fair comparison uses only the days on which a
+sensor and the reference sensor 90941 (the most complete) were both measured:
+
+```{python}
+#| label: same-days
+ref = obs[obs["station"] == "sensor_90941"].set_index("day")["pm25"]
+rows = []
+for st, g in obs.groupby("station"):
+    s = g.set_index("day")["pm25"]
+    common = s.index.intersection(ref.index)
+    rows.append({"station": LABEL[st], "shared days": len(common),
+                 "first": common.min().date(), "last": common.max().date(),
+                 "sensor mean": s[common].mean(), "90941 mean": ref[common].mean(),
+                 "ratio to 90941": s[common].mean() / ref[common].mean()})
+same_days = pd.DataFrame(rows).set_index("station").sort_values("ratio to 90941", ascending=False)
+same_days.round(2)
+```
+
+On the same days, 101172 (south) reads about 20% higher than 90941, 78340 (centre) about
+a quarter lower, and 84862 (far west) only a little over half as much. The ranking from the SQL query
+partly changes: 84862 looked second-worst only because it was online in winter. Two
+caveats: these are single low-cost sensors, not districts, and 101172 is a different
+model (SPS30) from the other three (SDS011), so part of the gap may be the instrument.
+
+## Forecast features
+
+`add_forecast_features()` adds, for every sensor and day, the PM2.5 of 1, 2 and 7 days
+before (`pm25_lag1/2/7`), the 7-day rolling mean (`pm25_roll7`), the calendar fields
+`month`, `dayofweek` and `season`, and the target `pm25_next_day`, which is tomorrow's
+daily mean. All features use today or earlier, so the model never sees the future.
+
+PM2.5 on days that were not measured is set to `NaN` **before** the lags are built. A
+lag or a target therefore never comes from a filled-in day, and the rows without a full
+measured history are dropped.
+
+```{python}
+#| label: features
+panel = daily.copy()
+panel.loc[~panel["measured"], ["pm25", "pm10"]] = np.nan
+feats = add_forecast_features(panel)
+feats = feats[feats["measured"]].sort_values(["day", "station"]).reset_index(drop=True)
+print(f"{len(feats)} rows, {feats['station'].nunique()} sensors, "
+      f"{feats['day'].min():%d %b %Y} – {feats['day'].max():%d %b %Y}")
+feats[["station", "day", "pm25", "pm25_lag1", "pm25_lag2", "pm25_lag7", "pm25_roll7",
+       "month", "dayofweek", "season", "pm25_next_day"]].head().round(1)
+```
+
+# Stage 3. Code architecture
+
+The notebook only calls functions; all logic lives in the `src` package.
+
+| module | contents |
+|---|---|
+| `src/config.py` | paths, column names, forecast settings (target, lags, test share) |
+| `src/download.py` | download from Sensor.Community and Open-Meteo, with retries |
+| `src/database.py` | class **`DatabaseManager`**: SQLite schema, loading, named queries |
+| `src/processing.py` | `read_station_files()`, class **`DataProcessor`** (chained cleaning steps with a log), `to_daily()`, `add_forecast_features()`, `seasonal_table()` |
+| `src/modeling.py` | class **`ModelPipeline`**: chronological split, `Pipeline` + `ColumnTransformer`, three models, evaluation against the baseline |
+| `src/viz.py` | one function per figure; each saves a PNG to `figures/` |
+| `sql/` | `schema.sql` (three tables with keys) and `queries.sql` (named queries) |
+| `tests/` | `pytest` tests on small synthetic data, no network needed |
+
+`DataProcessor` methods return `self`, so cleaning reads as one chain, and every step
+writes a line to `proc.log` (shown in Stage 2). Every public function and class has a
+docstring.
+
+# Stage 4. Defensive programming and tests
+
+Where the code checks its inputs instead of failing later with an unclear error:
+
+| place | check |
+|---|---|
+| `download._get()` | `try/except` on HTTP and connection errors, retry with back-off; a 404 means "no file for that day" |
+| `read_station_files()` | `FileNotFoundError` for a missing file; `try/except` on broken JSON |
+| `standardise_schema()` | `KeyError` if the weather or PM file lacks its time / PM2.5 columns |
+| `DataProcessor.__init__` | `TypeError` for a non-DataFrame, `ValueError` for an empty one, `KeyError` for missing columns |
+| `DataProcessor.result()` | `assert` that rows remain and every timestamp parsed |
+| `DatabaseManager.load_file()` / `query()` | `try/except` around parsing and SQL, re-raised with the file name or the query error |
+| `DatabaseManager.build_air_quality_db()` | `assert` that the air and weather tables align row for row |
+| `ModelPipeline.__init__` | `KeyError` for an unknown target, `ValueError` if the split leaves a set empty |
+| `viz` functions | `KeyError` for missing columns, `ValueError` for misaligned forecast series |
+
+The tests run on small synthetic files shaped like the real downloads:
+
+```{python}
+#| label: pytest
+result = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider"],
+                        capture_output=True, text=True)
+print(result.stdout[-1500:])
+```
+
+# Stage 5. Visualisation
+
+Only measured days are plotted.
+
+```{python}
+#| label: fig-monthly
+#| fig-cap: "Monthly mean PM2.5 per sensor. Breaks are months without measured days."
+viz.plot_monthly_pm25(obs, title=f"PM2.5 is about {peak_ratio:.0f} times higher in winter than in summer");
+```
+
+**Seasonality.** Every sensor follows the same curve: high from November to March, low
+and flat from April to September. The peak is in December and January, above the WHO
+daily guideline for whole months, while summer stays around 4–7 µg/m³. Where two sensors
+overlap, the curves run in parallel, so the season, not the location, drives most of the
+variation.
+
+```{python}
+#| label: fig-wind
+#| fig-cap: "Daily PM2.5 by daily mean wind speed. Boxes: middle 50% of days; white line: median."
+viz.plot_pm25_vs_wind(obs, title="Calm days are the dirtiest, most of all in the heating season");
+```
+
+**Wind.** In the heating season the median day falls from above 30 µg/m³ on calm days
+to about 13 on days with wind above 6 km/h, and every step up in wind lowers it. In the
+warm season PM2.5 stays low at any wind; only the 12 calm warm-season days stand out.
+The split matters: calm days are more common in winter, so pooling all days would credit
+wind with part of the winter effect.
+
+```{python}
+#| label: fig-season
+#| fig-cap: "Daily PM2.5 per season, all sensors. Each point is one sensor-day."
+viz.plot_season_box(obs, title="Winter days are the most polluted and the most variable");
+```
+
+**Seasons.** Three quarters of winter days are above the WHO line, while no summer day
+reaches it. Autumn is split: its median is low, but November days are already winter-like. Winter is also the most variable season: the same weather mechanism that
+produces smog (calm, cold air) can switch on and off within days, which is what the
+forecast in Stage 6 has to follow.
+
+```{python}
+#| label: fig-corr
+#| fig-cap: "Spearman correlation between daily PM2.5 and daily weather."
+viz.plot_correlation_heatmap(obs);
+```
+
+```{python}
+#| label: corr-heating
+cols = ["temp", "dewp", "rh", "pres", "rain", "wspm"]
+heating = obs["day"].dt.month.isin(viz.HEATING_MONTHS)
+pd.DataFrame({
+    "all measured days": obs[cols].corrwith(obs["pm25"], method="spearman"),
+    "heating season only": obs[heating][cols].corrwith(obs[heating]["pm25"], method="spearman"),
+}).round(2)
+```
+
+**Weather.** Over the whole year PM2.5 is most strongly related to temperature
+(negative), humidity (positive) and wind (negative). Within the heating season alone, the
+temperature and humidity correlations drop to −0.2 or weaker, while wind stays at about
+−0.5.
+So most of the year-round temperature effect is the season itself: cold days are heating
+days. Wind keeps its effect even inside winter: on calm days the smoke stays in the
+basin, and on windy days it is carried out. Rain (precipitation washing particles out)
+helps in the heating season too.
+
+# Stage 6. Forecasting tomorrow's PM2.5
+
+**Setup.**
+
+* **Target**: `pm25_next_day`, tomorrow's daily mean PM2.5 at the same sensor.
+* **Features**: today's PM2.5 and PM10, the lags and the 7-day mean, today's weather,
+  day of the week and season.
+* **Dropped features**: `month` and `station`.
+    * `month` as a number makes December (12) and January (1) look far apart, which
+      misleads the linear model; `season` carries the same information.
+    * `station` is dropped because sensor 101172 only appears in the test period, so the
+      model could not learn its one-hot column.
+* **Split**: chronological. The last 20% of days are the test set. A random split would
+  let the model train on days after the ones it is tested on, which is impossible in
+  real forecasting and makes the scores look better than they are.
+* **Preprocessing**: inside one scikit-learn `Pipeline`, fitted on the training period
+  only. A `ColumnTransformer` takes two routes:
+    * numeric columns: median imputation, then `StandardScaler`;
+    * categorical columns: most-frequent imputation, then `OneHotEncoder`.
+* **Models**: Ridge regression (linear), Random Forest (bagged trees), and gradient
+  boosting (boosted trees).
+* **Baseline**: "tomorrow = today", every model must beat it to be useful.
+
+```{python}
+#| label: model
+DROP = ["n_readings", "real_share", "measured", "month", "station"]
+mp = ModelPipeline(feats, target=config.TARGET, test_fraction=config.TEST_FRACTION,
+                   drop_cols=DROP, random_state=config.RANDOM_STATE).fit_all()
+# ModelPipeline sorts by day with pandas' default (unstable) sort and resets the index.
+# Repeating the same sort on the same frame gives the same order, so its rows line up.
+ordered = feats.sort_values("day").reset_index(drop=True)
+num = mp.X_test.select_dtypes("number").columns
+assert np.allclose(mp.X_test[num], ordered.loc[mp.X_test.index, num], equal_nan=True)
+train_days, test_days = ordered.loc[mp.X_train.index, "day"], ordered.loc[mp.X_test.index, "day"]
+print(f"train: {len(mp.X_train)} rows, {train_days.min():%d %b} – {train_days.max():%d %b %Y}")
+print(f"test:  {len(mp.X_test)} rows, {test_days.min():%d %b} – {test_days.max():%d %b %Y}")
+print("features:", ", ".join(mp.X_train.columns))
+```
+
+```{python}
+#| label: scores
+scores = mp.evaluate(persistence_col="pm25")
+base = scores.set_index("model").loc["baseline_tomorrow_equals_today"]
+scores["MAE vs baseline, %"] = (scores["MAE"] / base["MAE"] - 1) * 100
+scores.round(3)
+```
+
+```{python}
+#| label: best
+best = scores.iloc[0]
+gain = -best["MAE vs baseline, %"]
+```
+
+**What the metrics mean.**
+
+* **MAE**: the average size of the error in µg/m³.
+* **RMSE**: like MAE, but squares the errors first, so it punishes the few big misses
+  more.
+* **R²**: the share of the day-to-day variation in tomorrow's PM2.5 that the forecast
+  explains (1 is perfect, 0 is no better than always predicting the test mean).
+
+The best model, **`{python} best["model"]`**, misses tomorrow's mean by
+`{python} f"{best['MAE']:.1f}"` µg/m³ on average against `{python} f"{base['MAE']:.1f}"` for
+"tomorrow = today", which is `{python} f"{gain:.0f}"`% smaller. All three models beat the
+baseline on every metric. The gain is real but modest, and R² stays around 0.4: today's
+pollution says a lot about tomorrow's, but what really changes tomorrow is tomorrow's
+weather (a calm, cold night or a front with wind), and the model does not know it.
+
+The test period, October to December, is also the hardest part of the year: pollution
+rises from summer to winter levels and swings with every change in the weather.
+
+```{python}
+#| label: importance
+rf = mp.models["random_forest"]
+importance = pd.Series(rf.named_steps["model"].feature_importances_,
+                       index=rf.named_steps["prep"].get_feature_names_out())
+importance.index = importance.index.str.replace(r"^(num|cat)__", "", regex=True)
+importance.sort_values(ascending=False).head(8).rename("Random Forest importance").to_frame().round(3)
+```
+
+Today's PM2.5 and temperature carry most of the Random Forest's decisions, followed by
+the recent history and pressure.
+
+```{python}
+#| label: fig-forecast
+#| fig-cap: "Forecast vs actual over the test period for sensor 90941."
+test = ordered.loc[mp.X_test.index].assign(
+    forecast=mp.models[best["model"]].predict(mp.X_test))
+one = test[test["station"] == "sensor_90941"].sort_values("day")
+viz.plot_forecast(one["day"] + pd.Timedelta(days=1), one["pm25_next_day"],
+                  {f"{best['model']} forecast": one["forecast"],
+                   "baseline: tomorrow = today": one["pm25"]},
+                  title="Next-day forecast for sensor 90941, test period");
+```
+
+The baseline is the actual curve shifted by one day, so it is always one day late at
+every jump and then overshoots on the way back. The model is smoother: it does not copy
+yesterday's jumps, which is where it gains on ordinary days. Like the baseline, it does
+not see a smog episode coming. In early December it reached only about 46 µg/m³ while the
+actual value was about 70. Such episodes come with weather it cannot see in advance.
+
+**Why the filtering matters.** The same models on the table where filled-in days are
+treated as measurements:
+
+```{python}
+#| label: unfiltered
+naive = add_forecast_features(daily)
+mp_naive = ModelPipeline(naive, target=config.TARGET, test_fraction=config.TEST_FRACTION,
+                         drop_cols=DROP).fit_all()
+print(f"{len(naive)} rows instead of {len(feats)}")
+mp_naive.evaluate(persistence_col="pm25").round(3)
+```
+
+These scores are partly measured on filled-in days, whose PM2.5 is a constant monthly
+median. Such days are easy to predict, and they are not real air.
+
+# Conclusions
+
+**RQ1. Where and when is PM2.5 highest?**
+
+* **When.** The season dominates. December and January are the worst months; April to
+  September are clean.
+* **How large the peak is.** The pooled winter mean is `{python} f"{winter_mean:.0f}"`
+  µg/m³ against `{python} f"{summer_mean:.0f}"` in summer, about `{python} f"{peak_ratio:.0f}"`
+  times higher. `{python} f"{by_season.loc['winter', 'share_over_WHO']:.0f}"`% of winter
+  sensor-days exceed the WHO daily guideline, against none in summer.
+* **Where.** Compared on the same days, the southern sensor (101172) reads the highest
+  and the far-western one (84862) the lowest. With one sensor per area, two sensor models
+  and months of missing data, this is a weak signal, not a map of the city.
+
+**RQ2. How is weather related to pollution?** Calm air is the clearest driver: in the
+heating season the median day on calm days is more than twice the median on windy days,
+and wind keeps a correlation of about −0.5 with PM2.5 even within that season. Low
+temperature and high humidity go with high PM2.5 over the year, but mostly because they
+mark the heating season; within winter their effect is small.
+
+**RQ3. Can tomorrow be forecast?** Yes, a little better than "tomorrow = today": the best
+model reduces the average error by about `{python} f"{gain:.0f}"`%, to
+`{python} f"{best['MAE']:.1f}"` µg/m³. It follows the level well but cannot foresee sudden
+changes.
+
+**Limitations.**
+
+* Only 4 sensors, two of them for a few months. The sensors are low-cost; they are known
+  to read high in very humid air and are not reference monitors.
+* Weather is a model reanalysis at the sensor's coordinates, not a station measurement.
+* Long gaps are filled with a monthly median. We exclude these days from the analysis,
+  which leaves `{python} len(obs)` measured sensor-days.
+* One year of data: one winter to learn from and a test period that covers only the
+  start of the next one.
+
+**Next steps.**
+
+* Add tomorrow's weather forecast (wind, temperature, precipitation) as features: this
+  is what limits the forecast now.
+* Add more sensors (other networks, the official Kazhydromet stations) to compare
+  districts properly.
+* Collect a second winter to train and test on full heating seasons.
+* Correct the low-cost readings for humidity.
