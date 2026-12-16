@@ -89,6 +89,7 @@ class DataProcessor:
         self.log: list[str] = []
 
     def _check(self, columns) -> None:
+        """Raise KeyError if any of ``columns`` is not in the table."""
         missing = [c for c in columns if c not in self.df.columns]
         if missing:
             raise KeyError(f"Unknown columns: {missing}")
